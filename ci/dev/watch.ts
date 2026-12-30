@@ -7,6 +7,7 @@ interface DevelopmentCompilers {
   vscode: ChildProcess
   vscodeWebExtensions: ChildProcess
   codeServer: ChildProcess
+  browser: ChildProcess
   plugins: ChildProcess | undefined
 }
 
@@ -45,6 +46,7 @@ class Watcher {
 
   private readonly compilers: DevelopmentCompilers = {
     codeServer: spawn("tsc", ["--watch", "--pretty", "--preserveWatchOutput"], { cwd: this.rootPath }),
+    browser: spawn("pnpm", ["run", "build:browser", "--watch=forever"], { cwd: this.rootPath }),
     vscode: spawn("pnpm", ["run", "watch"], { cwd: this.paths.vscodeDir }),
     vscodeWebExtensions: spawn("pnpm", ["run", "watch-web"], { cwd: this.paths.vscodeDir }),
     plugins: this.paths.pluginDir

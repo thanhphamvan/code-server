@@ -7,6 +7,7 @@ main() {
   cd "$(dirname "${0}")/../.."
 
   tsc
+  pnpm run build:browser
 
   # If out/node/entry.js does not already have the shebang,
   # we make sure to add it and make it executable.

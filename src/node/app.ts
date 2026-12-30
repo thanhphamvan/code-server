@@ -7,6 +7,7 @@ import * as httpolyglot from "httpolyglot"
 import { Disposable } from "../common/emitter"
 import * as util from "../common/util"
 import { DefaultedArgs } from "./cli"
+import { Gateway } from "./gateway"
 import { disposer } from "./http"
 import { isNodeJSErrnoException } from "./util"
 import { EditorSessionManager, makeEditorSessionManagerServer } from "./vscodeSocket"
@@ -25,6 +26,8 @@ export interface App extends Disposable {
   server: http.Server
   /** Handles requests to the editor session management API. */
   editorSessionManagerServer: http.Server
+  /** Stands in front of the routers when messages are encrypted. */
+  gateway?: Gateway
 }
 
 const isSocketOpts = (opts: ListenOptions): opts is SocketOptions => {
@@ -77,32 +80,45 @@ export const createApp = async (args: DefaultedArgs): Promise<App> => {
   const router = express()
   router.use(compression())
 
+  const gateway = args.encrypt ? await Gateway.create(args) : undefined
+  const handler = gateway?.router || router
+
   const server = args.cert
     ? httpolyglot.createServer(
         {
           cert: args.cert && (await fs.readFile(args.cert.value)),
           key: args["cert-key"] && (await fs.readFile(args["cert-key"])),
         },
-        router,
+        handler,
       )
-    : http.createServer(router)
+    : http.createServer(handler)
 
   const disposeServer = disposer(server)
 
-  await listen(server, args)
-
   const wsRouter = express()
-  handleUpgrade(wsRouter, server)
+  let disposeInnerServer: Disposable["dispose"] | undefined
+  if (gateway) {
+    const innerServer = http.createServer(router)
+    disposeInnerServer = disposer(innerServer)
+    await listen(innerServer, { socket: gateway.socket })
+    handleUpgrade(wsRouter, innerServer)
+    gateway.handleUpgrade(server)
+  } else {
+    handleUpgrade(wsRouter, server)
+  }
+
+  await listen(server, args)
 
   const editorSessionManager = new EditorSessionManager()
   const editorSessionManagerServer = await makeEditorSessionManagerServer(args["session-socket"], editorSessionManager)
   const disposeEditorSessionManagerServer = disposer(editorSessionManagerServer)
 
   const dispose = async () => {
-    await Promise.all([disposeServer(), disposeEditorSessionManagerServer()])
+    await Promise.all([disposeServer(), disposeInnerServer?.(), disposeEditorSessionManagerServer()])
+    await gateway?.dispose()
   }
 
-  return { router, wsRouter, server, dispose, editorSessionManagerServer }
+  return { router, wsRouter, server, dispose, editorSessionManagerServer, gateway }
 }
 
 /**

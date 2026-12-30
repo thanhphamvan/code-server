@@ -152,7 +152,7 @@ export const openInExistingInstance = async (args: DefaultedArgs, socketPath: st
 
 export const runCodeServer = async (
   args: DefaultedArgs,
-): Promise<{ dispose: Disposable["dispose"]; server: http.Server }> => {
+): Promise<{ dispose: Disposable["dispose"]; server: http.Server; encryptToken?: string }> => {
   logger.info(`code-server ${version} ${commit}`)
 
   // Load custom strings if provided
@@ -196,6 +196,16 @@ export const runCodeServer = async (
     logger.info(`  - Using certificate for HTTPS: ${args.cert.value}`)
   } else {
     logger.info("  - Not serving HTTPS")
+  }
+
+  // Browsers do not send the part after the #.
+  const openAddress = typeof serverAddress === "string" ? serverAddress : new URL(serverAddress)
+  if (app.gateway) {
+    if (typeof openAddress !== "string") {
+      openAddress.hash = `k=${app.gateway.token}`
+    }
+    logger.info("  - Messages are encrypted, the page asks for a private key")
+    logger.info(`    - Open ${typeof openAddress === "string" ? `the page with #k=${app.gateway.token}` : openAddress}`)
   }
 
   if (args["idle-timeout-seconds"]) {
@@ -259,7 +269,7 @@ export const runCodeServer = async (
 
   if (args.open) {
     try {
-      await open(serverAddress)
+      await open(openAddress)
       logger.info(`Opened ${serverAddress}`)
     } catch (error) {
       logger.error("Failed to open", field("address", serverAddress.toString()), field("error", error))
@@ -268,6 +278,7 @@ export const runCodeServer = async (
 
   return {
     server: app.server,
+    encryptToken: app.gateway?.token,
     dispose: async () => {
       disposeRoutes()
       await app.dispose()

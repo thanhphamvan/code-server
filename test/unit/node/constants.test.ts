@@ -76,7 +76,8 @@ describe("constants", () => {
 
     describe("getPackageJson", () => {
       it("should log a warning if package.json not found", () => {
-        const expectedErrorMessage = "Cannot find module './package.json' from 'src/node/constants.ts'"
+        // What follows depends on the engine.
+        const expectedErrorMessage = expect.stringContaining("Cannot find module './package.json'")
 
         constants.getPackageJson("./package.json")
 
@@ -90,7 +91,7 @@ describe("constants", () => {
         const packageJson = constants.getPackageJson("../../package.json")
         expect(packageJson).toStrictEqual(mockPackageJson)
 
-        const codePackageJson = constants.getPackageJson("../../lib/vscode/package.json")
+        const codePackageJson = constants.getPackageJson(path.join(constants.vsRootPath, "package.json"))
         expect(codePackageJson).toStrictEqual(mockCodePackageJson)
       })
     })

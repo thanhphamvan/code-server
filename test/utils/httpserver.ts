@@ -13,6 +13,8 @@ import { handleUpgrade } from "../../src/node/wsRouter"
 export class HttpServer {
   private hs: http.Server
   public dispose: Disposable["dispose"]
+  /** The token of the link when code-server runs with --encrypt. */
+  public encryptToken?: string
 
   /**
    * Expects a server and a disposal that cleans up the server (and anything
@@ -20,8 +22,9 @@ export class HttpServer {
    *
    * Otherwise a new server is created.
    */
-  public constructor(server?: { server: http.Server; dispose: Disposable["dispose"] }) {
+  public constructor(server?: { server: http.Server; dispose: Disposable["dispose"]; encryptToken?: string }) {
     this.hs = server?.server || http.createServer()
+    this.encryptToken = server?.encryptToken
     this.dispose = server?.dispose || disposer(this.hs)
   }
 

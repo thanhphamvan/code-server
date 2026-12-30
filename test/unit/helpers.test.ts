@@ -14,7 +14,8 @@ describe("test helpers", () => {
   it("should return a temp directory", async () => {
     const pathToTempDir = await tmpdir(testName)
     expect(pathToTempDir).toContain(testName)
-    expect(fs.access(pathToTempDir)).resolves.toStrictEqual(undefined)
+    // Throws if it does not exist.
+    await fs.access(pathToTempDir)
   })
 })
 

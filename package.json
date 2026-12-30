@@ -12,6 +12,7 @@
   "scripts": {
     "clean": "./ci/build/clean.sh",
     "build": "./ci/build/build-code-server.sh",
+    "build:browser": "esbuild src/browser/sealedWorker.ts src/browser/sealedSocket.ts src/browser/unlock.ts --bundle --minify --target=es2022 --outdir=out/browser/bundle",
     "build:vscode": "./ci/build/build-vscode.sh",
     "doctoc": "./ci/dev/doctoc.sh",
     "release": "./ci/build/build-release.sh",
@@ -52,6 +53,7 @@
     "@types/trusted-types": "^2.0.4",
     "@types/ws": "^8.5.5",
     "doctoc": "^2.2.1",
+    "esbuild": "^0.28.2",
     "eslint": "^9.12.0",
     "eslint-config-prettier": "^10.1.8",
     "eslint-import-resolver-typescript": "^4.4.4",
@@ -66,6 +68,8 @@
   },
   "dependencies": {
     "@coder/logger": "^3.0.1",
+    "@hpke/common": "^1.13.0",
+    "@hpke/core": "^1.10.1",
     "argon2": "^0.45.1",
     "compression": "^1.7.4",
     "cookie": "^1.1.1",

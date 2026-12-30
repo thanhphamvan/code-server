@@ -420,7 +420,7 @@ describe("proxy", () => {
       const ws = await codeServer.wsWait(proxyPath + "/cookies", { headers })
       const got = await new Promise((resolve) => {
         ws.send("init")
-        ws.on("message", (msg) => resolve(msg))
+        ws.on("message", (msg) => resolve(msg.toString()))
       })
       ws.terminate()
       expect(got).toBe(expected)
