@@ -14,6 +14,7 @@ description: "A comprehensive guide for developers to securely access and expose
   - [Using a self-signed certificate](#using-a-self-signed-certificate)
   - [TLS 1.3 and Safari](#tls-13-and-safari)
   - [Cloudflare Rocket Loader](#cloudflare-rocket-loader)
+- [Encrypting messages with a key](#encrypting-messages-with-a-key)
 - [External authentication](#external-authentication)
 - [HTTPS and self-signed certificates](#https-and-self-signed-certificates)
 - [Accessing web services](#accessing-web-services)
@@ -294,6 +295,49 @@ Setting:    Rocket Loader -> Off
 
 Adding `'unsafe-inline'` to the policy does not help, because CSP ignores it
 whenever a nonce or hash is present.
+
+## Encrypting messages with a key
+
+HTTPS often ends at a proxy, for example at a tunnel provider or a company
+gateway, and whoever runs that proxy can read everything, including your
+password and what you type in the terminal. With `--encrypt` the browser and
+code-server encrypt the messages between them once more, so such a proxy only
+sees headers, timing, sizes and an id.
+
+First make a P-256 key on the machine with the browser. Other kinds of keys do
+not work, nor does the default file format of OpenSSH:
+
+```console
+ssh-keygen -t ecdsa -b 256 -m PKCS8 -f code-server-key
+```
+
+Then start code-server with `--encrypt`, or put `encrypt: true` in the config
+file, and open the link that it prints:
+
+```console
+code-server --encrypt
+```
+
+The link ends in `#k=` and a secret token. Browsers do not send that part, but
+do not share the link through the proxy that you want to keep out. The page asks
+for the key file and its passphrase before it shows anything else, even the
+login. The private key never leaves the browser.
+
+Some things to know:
+
+- The address must start with `https://`, or be `localhost`. If you use a self
+  signed certificate the browser has to trust it.
+- This does not replace authentication, so keep the password on. A login belongs
+  to the key, so browsers that use the same key share it.
+- With `--proxy-domain`, each subdomain asks for the key once. Add the `#k=` part
+  of the link to its address the first time, like
+  `https://8080.<domain>/#k=<token>`.
+- After a forced reload, or on the first visit to an address, the proxy can see
+  that address, including the folder in it.
+- A proxy that changes the scripts of the page can break the protection, so this
+  helps against one that reads or logs, not against one that attacks you.
+- To replace the token, delete `encrypt-token` in the user data directory and
+  restart code-server.
 
 ## External authentication
 

@@ -22,6 +22,12 @@ Code v99.99.999
 
 ## Unreleased
 
+### Added
+
+- New `--encrypt` flag to encrypt the messages between the browser and
+  code-server with a key, so that a proxy that opens HTTPS cannot read them. See
+  the [guide](./docs/guide.md#encrypting-messages-with-a-key).
+
 ### Fixed
 
 - PDF files now open in the built-in PDF preview instead of getting stuck on
