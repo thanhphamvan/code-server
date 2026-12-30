@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; worker-src 'self'; img-src 'self'; form-action 'none'"
+    />
+    <meta name="referrer" content="strict-origin" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Unlock {{APP_NAME}}</title>
+    <link rel="icon" href="{{CS_STATIC_BASE}}/src/browser/media/favicon-dark-support.svg" />
+    <link rel="alternate icon" href="{{CS_STATIC_BASE}}/src/browser/media/favicon.ico" />
+    <link href="{{CS_STATIC_BASE}}/src/browser/pages/global.css" rel="stylesheet" />
+    <link href="{{CS_STATIC_BASE}}/src/browser/pages/unlock.css" rel="stylesheet" />
+  </head>
+  <body>
+    <div class="center-container">
+      <div class="card-box">
+        <div class="header">
+          <h1 class="main">Unlock with your private key</h1>
+          <div class="sub">
+            Everything after this page travels encrypted, starting with the login. The key and its passphrase stay in
+            this browser; only the public half is sent.
+          </div>
+        </div>
+        <div class="content">
+          <form id="unlock">
+            <div id="fields" hidden>
+              <label>Private key file <input id="key" type="file" required /></label>
+              <label>Passphrase of the key <input id="passphrase" type="password" autocomplete="off" required /></label>
+              <input id="submit" class="submit -button" value="Unlock" type="submit" />
+            </div>
+            <p id="refused" class="error" role="alert"></p>
+          </form>
+          <details>
+            <summary>I have no key yet</summary>
+            <p>Run this in a terminal on this computer and give it a passphrase:</p>
+            <pre id="make-key"></pre>
+            <p>Then pick the file <code>code-server-key</code> above, not <code>code-server-key.pub</code>.</p>
+          </details>
+        </div>
+      </div>
+    </div>
+    <script src="{{CS_STATIC_BASE}}/out/browser/bundle/unlock.js"></script>
+  </body>
+</html>

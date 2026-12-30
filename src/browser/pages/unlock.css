@@ -1,0 +1,42 @@
+body {
+  overflow: auto;
+}
+
+label {
+  display: block;
+  margin-bottom: 20px;
+}
+
+label > input {
+  box-sizing: border-box;
+  display: block;
+  margin-top: 8px;
+  width: 100%;
+}
+
+label > input[type="password"] {
+  background-color: rgb(244, 247, 252);
+  background-color: light-dark(rgb(244, 247, 252), #374151);
+  border-radius: 5px;
+  border: 1px solid #ddd;
+  border: 1px solid light-dark(#ddd, #4b5563);
+  color: inherit;
+  padding: 16px;
+}
+
+.error {
+  color: red;
+  overflow-wrap: anywhere;
+}
+
+summary {
+  cursor: pointer;
+}
+
+pre {
+  background-color: rgb(244, 247, 252);
+  background-color: light-dark(rgb(244, 247, 252), #374151);
+  border-radius: 5px;
+  padding: 12px;
+  white-space: pre-wrap;
+}

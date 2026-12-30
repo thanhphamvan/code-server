@@ -90,7 +90,8 @@ export const register = async (
     // If we're handling TLS ensure all requests are redirected to HTTPS.
     // TODO: This does *NOT* work if you have a base path since to specify the
     // protocol we need to specify the whole path.
-    if (args.cert && !(req.connection as tls.TLSSocket).encrypted) {
+    // With --encrypt the gateway handles TLS and we are behind it.
+    if (args.cert && !args.encrypt && !(req.connection as tls.TLSSocket).encrypted) {
       return res.redirect(`https://${req.headers.host}${req.originalUrl}`)
     }
     next()

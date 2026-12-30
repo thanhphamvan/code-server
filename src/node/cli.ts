@@ -94,6 +94,7 @@ export interface UserProvidedArgs extends UserProvidedCodeArgs {
   version?: boolean
   "proxy-domain"?: string[]
   "skip-auth-preflight"?: boolean
+  encrypt?: boolean
   "reuse-window"?: boolean
   "new-window"?: boolean
   wait?: boolean
@@ -301,6 +302,11 @@ export const options: Options<Required<UserProvidedArgs>> = {
   "skip-auth-preflight": {
     type: "boolean",
     description: "Allows preflight requests through proxy without authentication.",
+  },
+  encrypt: {
+    type: "boolean",
+    description:
+      "Encrypt messages between the browser and code-server, including the login, so that a proxy that opens HTTPS cannot read them. The page asks for a private key.",
   },
   "ignore-last-opened": {
     type: "boolean",
