@@ -1,5 +1,8 @@
 import * as sealed from "../common/sealed"
 
+/** How many messages of an answer to open side by side. */
+const AHEAD = 4
+
 export interface Session {
   keys: CryptoKeyPair
   token: string
@@ -28,7 +31,7 @@ export const register = async (base: string, keys: CryptoKeyPair, token: string)
     keys,
     token,
     id,
-    server: await sealed.suite.kem.deserializePublicKey(await response.arrayBuffer()),
+    server: await sealed.web.suite.kem.deserializePublicKey(await response.arrayBuffer()),
     skew: Number(response.headers.get("X-Time")) - Date.now(),
   }
 }
@@ -39,6 +42,8 @@ export const register = async (base: string, keys: CryptoKeyPair, token: string)
  */
 export class Channel {
   private renewing?: Promise<Session>
+  /** The next request can start right away with this. */
+  private ready?: { session: Session; start: Promise<sealed.Start> }
 
   public constructor(
     private readonly base: string,
@@ -58,7 +63,24 @@ export class Channel {
   }
 
   private peer(session: Session): sealed.Peer {
-    return { mine: session.keys, theirs: session.server, token: session.token }
+    return { engine: sealed.web, mine: session.keys, theirs: session.server, token: session.token }
+  }
+
+  /** Get ready for a request, and use each preparation only once. */
+  private prepare(session: Session): Promise<sealed.Start> {
+    const ready = this.ready
+    this.ready = undefined
+    return ready?.session === session ? ready.start : sealed.prepare(this.peer(session), "request")
+  }
+
+  /** Prepare the next request while the server works on this one. */
+  private prepareNext(session: Session): void {
+    if (this.ready?.session !== session) {
+      const start = sealed.prepare(this.peer(session), "request")
+      // Whoever uses it sees the error.
+      start.catch(() => undefined)
+      this.ready = { session, start }
+    }
   }
 
   /** Like `fetch` for a path on the server, which starts with a slash. */
@@ -69,16 +91,31 @@ export class Channel {
       headers.push(["referer", request.referrer])
     }
     const post = async (session: Session) => {
-      const head: sealed.RequestHead = { method: request.method, url, headers, time: Date.now() + session.skew }
-      const asked = await sealed.sealer(this.peer(session), "request", sealed.utf8(session.id))
-      const plain = sealed.concat(sealed.utf8(JSON.stringify(head) + "\n"), body)
-      const response = await fetch(`${this.base}_sealed`, {
+      const begin = await this.prepare(session)
+      const time = Date.now() + session.skew
+      const head: sealed.RequestHead = { method: request.method, url, headers, time, size: body.length }
+      const first = sealed.concat(sealed.utf8(JSON.stringify(head) + "\n"), body.subarray(0, sealed.PIECE))
+      const asked = await begin(sealed.utf8(session.id), first)
+      const rest = body.subarray(sealed.PIECE)
+      const count = Math.ceil(rest.length / sealed.PIECE)
+      const start = sealed.concat(asked.point, sealed.length([asked.sealed]), asked.sealed)
+      const message = new Uint8Array(start.length + rest.length + count * (4 + sealed.TAG))
+      message.set(start)
+      if (count > 0) {
+        const { sealFrame } = await asked.up()
+        // Every piece has its place, so it can be put there as soon as it is done.
+        const place = async (piece: Uint8Array, i: number) =>
+          message.set(await sealFrame(piece), start.length + i * (4 + sealed.PIECE + sealed.TAG))
+        await Promise.all(Array.from(sealed.split(rest), place))
+      }
+      const sent = fetch(`${this.base}_sealed`, {
         method: "POST",
         headers: { "X-Id": session.id, "Content-Type": "application/octet-stream" },
-        body: sealed.concat(asked.point, await asked.seal(plain)),
+        body: message,
         signal: request.signal,
       })
-      return { response, session, point: asked.point }
+      this.prepareNext(session)
+      return { response: await sent, down: asked.down }
     }
     let answer = await post(this.session)
     if (answer.response.status === 403) {
@@ -87,23 +124,52 @@ export class Channel {
     if (!answer.response.ok || !answer.response.body) {
       throw new Error(`The gateway of code-server answered ${answer.response.status}`)
     }
-    const take = reader(answer.response.body)
-    const open = await sealed.opener(this.peer(answer.session), "response", answer.point, await take(sealed.POINT))
-    const next = async () => {
-      const size = await take(4)
-      return open(await take(new DataView(size.buffer, size.byteOffset).getUint32(0)))
+    const source = answer.response.body.getReader()
+    const { take, takeFrame } = sealed.reader(() => source.read())
+    const { open } = await answer.down(await take(sealed.SALT))
+    let lastTaken: Promise<unknown> = Promise.resolve()
+    const next = (): Promise<Uint8Array<ArrayBuffer>> => {
+      // Messages are taken one by one, but opening one does not hold up the next.
+      const taken = lastTaken.then(takeFrame)
+      lastTaken = taken
+      const plain = taken.then((parts) => open(...parts))
+      // Whoever waits for it sees the error, and nobody waits for more than the last one.
+      plain.catch(() => undefined)
+      return plain
     }
-    const head: sealed.ResponseHead = JSON.parse(sealed.text(await next()))
+    // The first byte of a message says whether it is the last one.
+    const first = await next()
+    const end = first.indexOf(10)
+    const head: sealed.ResponseHead = JSON.parse(sealed.text(first.subarray(1, end)))
+    const ahead: Promise<Uint8Array<ArrayBuffer>>[] = []
+    let isLast = first[0] === 1
     const content = new ReadableStream<Uint8Array<ArrayBuffer>>({
-      async pull(controller) {
-        const data = await next()
-        if (data.length === 0) {
+      start(controller) {
+        if (first.length > end + 1) {
+          controller.enqueue(first.subarray(end + 1))
+        }
+        if (isLast) {
           controller.close()
-        } else {
-          controller.enqueue(data)
         }
       },
-      cancel: () => take.cancel(),
+      async pull(controller) {
+        // An empty message must not end up as an empty chunk, so go on until there is something to show.
+        for (let shown = false; !shown && !isLast;) {
+          while (ahead.length < AHEAD) {
+            ahead.push(next())
+          }
+          const plain = await ahead.shift()!
+          isLast = plain[0] === 1
+          if (plain.length > 1) {
+            controller.enqueue(plain.subarray(1))
+            shown = true
+          }
+        }
+        if (isLast) {
+          controller.close()
+        }
+      },
+      cancel: () => source.cancel(),
     })
     return new Response([204, 205, 304].includes(head.status) ? null : content, head)
   }
@@ -127,8 +193,10 @@ export class Channel {
     protocols: string[],
   ): Promise<SealedLink> {
     const head: sealed.SocketHead = { url, protocols, time: Date.now() + session.skew }
-    const up = await sealed.sealer(this.peer(session), "socket up", sealed.utf8(session.id))
-    const hello = sealed.concat(up.point, await up.seal(sealed.utf8(JSON.stringify(head))))
+    const greeting = sealed.utf8(JSON.stringify(head))
+    const asked = await sealed.start(this.peer(session), "socket", sealed.utf8(session.id), greeting)
+    const hello = sealed.concat(asked.point, asked.sealed)
+    const { seal } = await asked.up()
     const socket = new native(`${this.base.replace(/^http/, "ws")}_sealed?id=${session.id}`)
     socket.binaryType = "arraybuffer"
     // Messages that arrive before the caller listens must not get lost.
@@ -142,10 +210,9 @@ export class Channel {
       socket.onclose = ({ code }) =>
         reject(code === sealed.RENEW ? new RefusedError() : new Error(`closed with ${code}`))
     })
-    const point = first.slice(0, sealed.POINT)
-    const open = await sealed.opener(this.peer(session), "socket down", up.point, point)
-    const { protocol } = JSON.parse(sealed.text(await open(first.slice(sealed.POINT))))
-    return { socket, protocol, seal: up.seal, open, early }
+    const { open } = await asked.down(first.subarray(0, sealed.SALT))
+    const { protocol } = JSON.parse(sealed.text(await open(first.subarray(sealed.SALT))))
+    return { socket, protocol, seal, open, early }
   }
 }
 
@@ -153,30 +220,8 @@ export interface SealedLink {
   socket: WebSocket
   protocol: string
   seal: sealed.Seal
-  open: sealed.Seal
+  open: sealed.Open
   early: MessageEvent[]
-}
-
-/** Read exact amounts from a stream. */
-const reader = (stream: ReadableStream<Uint8Array>) => {
-  const source = stream.getReader()
-  let parts: Uint8Array[] = []
-  let have = 0
-  const take = async (size: number): Promise<Uint8Array> => {
-    while (have < size) {
-      const { done, value } = await source.read()
-      if (done) {
-        throw new Error("The answer was cut off")
-      }
-      parts.push(value)
-      have += value.length
-    }
-    const all = parts.length === 1 ? parts[0] : sealed.concat(...parts)
-    parts = [all.subarray(size)]
-    have -= size
-    return all.subarray(0, size)
-  }
-  return Object.assign(take, { cancel: () => source.cancel() })
 }
 
 /** Stands in for `WebSocket` and seals every message. */
@@ -202,6 +247,7 @@ export class SealedWebSocket extends EventTarget {
   private link?: SealedLink
   private waiting = 0
   /** Both directions must keep their order while messages are sealed. */
+  private lastSealed: Promise<unknown> = Promise.resolve()
   private lastUp = Promise.resolve()
   private lastDown = Promise.resolve()
 
@@ -241,8 +287,15 @@ export class SealedWebSocket extends EventTarget {
             : sealed.concat(new Uint8Array([1]), new Uint8Array(data))
     const size = typeof data === "string" ? data.length : data instanceof Blob ? data.size : data.byteLength
     this.waiting += size
-    this.lastUp = this.lastUp
-      .then(async () => this.link!.socket.send(await this.link!.seal(await plain)))
+    // Sealing must start in order, but one message need not wait until another is done.
+    const started = this.lastSealed.then(() => plain).then((plain) => [this.link!.seal(plain)])
+    this.lastSealed = started
+    const before = this.lastUp
+    this.lastUp = started
+      .then(async ([message]) => {
+        const [ready] = await Promise.all([message, before])
+        this.link!.socket.send(ready)
+      })
       .catch(() => this.fail())
       .finally(() => (this.waiting -= size))
   }
@@ -265,9 +318,11 @@ export class SealedWebSocket extends EventTarget {
     this.protocol = link.protocol
     this.emit(new Event("open"))
     const receive = ({ data }: MessageEvent) => {
+      const opened = link.open(new Uint8Array(data))
+      opened.catch(() => undefined)
       this.lastDown = this.lastDown
         .then(async () => {
-          const plain = await link.open(new Uint8Array(data))
+          const plain = await opened
           const shown =
             plain[0] === 0
               ? sealed.text(plain.subarray(1))

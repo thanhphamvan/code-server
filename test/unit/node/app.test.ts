@@ -266,18 +266,36 @@ describe("listen (socket-fd)", () => {
   // activation case where the process inherits an fd and calls listen(2) on it.
   // Using a live net.Server's fd instead fails with EEXIST because the socket
   // is already listening in-process.
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const { TCP, constants: TCPConstants } = (process as any).binding("tcp_wrap")
+  const bindSocket = (): { fd: number; close: () => void } => {
+    if (process.versions.bun) {
+      // Bun has no tcp_wrap, so ask the system directly.
+      const isMac = process.platform === "darwin"
+      const { symbols } = require("bun:ffi").dlopen(isMac ? "libSystem.B.dylib" : "libc.so.6", {
+        socket: { args: ["int", "int", "int"], returns: "int" },
+        bind: { args: ["int", "ptr", "int"], returns: "int" },
+      })
+      const fd = symbols.socket(2, 1, 0) // AF_INET, SOCK_STREAM
+      const address = Buffer.from([...(isMac ? [16, 2] : [2, 0]), 0, 0, 127, 0, 0, 1, ...Array(8).fill(0)])
+      if (fd < 0 || symbols.bind(fd, address, address.length) !== 0) {
+        throw new Error("could not bind a socket")
+      }
+      // The server closes it.
+      return { fd, close: () => undefined }
+    }
+    const { TCP, constants: TCPConstants } = (process as any).binding("tcp_wrap")
+    const socket = new TCP(TCPConstants.SERVER)
+    socket.bind("127.0.0.1", 0)
+    return socket
+  }
 
-  let inherited: any
+  let inherited: ReturnType<typeof bindSocket>
   let httpServer: http.Server
   let unlinkSpy: jest.SpyInstance
 
   beforeEach(async () => {
     mockLogger()
     unlinkSpy = jest.spyOn(promises, "unlink")
-    inherited = new TCP(TCPConstants.SERVER)
-    inherited.bind("127.0.0.1", 0)
+    inherited = bindSocket()
     httpServer = http.createServer()
   })
 
@@ -297,7 +315,7 @@ describe("listen (socket-fd)", () => {
   })
 
   it("listens on an inherited fd without unlinking", async () => {
-    const fd = inherited.fd as number
+    const fd = inherited.fd
     await listen(httpServer, { "socket-fd": fd })
     expect(httpServer.address()).not.toBeNull()
     expect(unlinkSpy).not.toHaveBeenCalled()

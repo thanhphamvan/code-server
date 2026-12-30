@@ -76,6 +76,7 @@ describe("Heart", () => {
   })
 
   it("should beat twice without warnings", async () => {
+    jest.useFakeTimers()
     heart = new Heart(`${testDir}/hello.txt`, jest.fn().mockResolvedValue(true))
     await heart.beat()
     jest.runAllTimers()

@@ -5,13 +5,15 @@ import * as http from "http"
 import * as net from "net"
 import Websocket from "ws"
 import { Channel, register, SealedWebSocket, Session } from "../../../src/browser/sealedClient"
-import { isPublic, sealer, suite, utf8 } from "../../../src/common/sealed"
+import { concat, isPublic, length, PIECE, POINT, start, utf8, web } from "../../../src/common/sealed"
 import { getToken } from "../../../src/node/gateway"
 import { clean, mockLogger, tmpdir } from "../../utils/helpers"
 import { HttpServer } from "../../utils/httpserver"
 import * as integration from "../../utils/integration"
 
 const password = "correct-horse-battery"
+/** The password is hashed for every request, which adds up on a busy machine. */
+const SLOW = 30_000
 
 describe("gateway", () => {
   const previousPassword = process.env.PASSWORD
@@ -23,6 +25,9 @@ describe("gateway", () => {
   const sockets = new Set<net.Socket>()
   /** Everything that a proxy between the browser and code-server sees. */
   let wire = ""
+  const big = Buffer.alloc(5 * PIECE + 7, "0123456789a")
+  /** How many requests reached the app whole. */
+  let finished = 0
 
   const listen = (server: net.Server): Promise<number> =>
     new Promise((resolve) => {
@@ -30,7 +35,7 @@ describe("gateway", () => {
     })
 
   const newChannel = async (change: Partial<Session> = {}): Promise<Channel> => {
-    const session = await register(base, await suite.kem.generateKeyPair(), token)
+    const session = await register(base, await web.suite.kem.generateKeyPair(), token)
     return new Channel(base, { ...session, ...change })
   }
 
@@ -57,9 +62,20 @@ describe("gateway", () => {
         res.write("first")
         return void setTimeout(() => res.end("last"), 300)
       }
+      if (req.url === "/big") {
+        return void res.end(big)
+      }
+      if (req.url === "/early") {
+        return void res.writeHead(413, { Connection: "close" }).end("too large")
+      }
+      if (req.url === "/empty") {
+        return void res.writeHead(204).end()
+      }
       const chunks: Buffer[] = []
       req.on("data", (chunk) => chunks.push(chunk))
+      req.on("error", () => undefined)
       req.on("end", () => {
+        finished++
         res.writeHead(201, { "X-Url": req.url, "Set-Cookie": "flavor=secret-chocolate" })
         res.end(Buffer.concat([Buffer.from(`${req.method} ${req.headers["x-custom"]} `), ...chunks]))
       })
@@ -215,21 +231,21 @@ describe("gateway", () => {
   })
 
   it("should refuse keys without the token", async () => {
-    const keys = await suite.kem.generateKeyPair()
+    const keys = await web.suite.kem.generateKeyPair()
     await expect(register(base, keys, "guess")).rejects.toThrow("refused")
     expect((await fetch(`${base}_sealed/key`, { method: "POST" })).status).toBe(403)
   })
 
   it("should refuse changed, repeated and old messages", async () => {
-    const keys = await suite.kem.generateKeyPair()
+    const keys = await web.suite.kem.generateKeyPair()
     const session = await register(base, keys, token)
     const post = async (body: Uint8Array<ArrayBuffer>) =>
       (await fetch(`${base}_sealed`, { method: "POST", headers: { "X-Id": session.id }, body })).status
     const message = async (time: number, sender = keys) => {
-      const peer = { mine: sender, theirs: session.server, token }
-      const { point, seal } = await sealer(peer, "request", utf8(session.id))
-      const head = JSON.stringify({ method: "GET", url: "/login", headers: [], time })
-      return new Uint8Array(Buffer.concat([point, await seal(utf8(`${head}\n`))]))
+      const peer = { engine: web, mine: sender, theirs: session.server, token }
+      const head = JSON.stringify({ method: "GET", url: "/login", headers: [], time, size: 0 })
+      const { point, sealed } = await start(peer, "request", utf8(session.id), utf8(`${head}\n`))
+      return concat(point, length([sealed]), sealed)
     }
     const good = await message(Date.now())
     const changed = good.slice()
@@ -239,12 +255,114 @@ describe("gateway", () => {
     expect(await post(good)).toBe(403)
     expect(await post(await message(Date.now() - 10 * 60 * 1000))).toBe(403)
     // Having the token and the id is not enough without the private key.
-    expect(await post(await message(Date.now(), await suite.kem.generateKeyPair()))).toBe(403)
+    expect(await post(await message(Date.now(), await web.suite.kem.generateKeyPair()))).toBe(403)
     expect(await post(new Uint8Array([1, 2, 3]))).toBe(403)
   })
 
+  it(
+    "should pass large bodies on and refuse changed ones",
+    async () => {
+      const channel = await newChannel()
+      await login(channel)
+      const body = new Uint8Array(3 * PIECE + 5).map((_, i) => i % 251)
+      for (const size of [0, PIECE, PIECE + 1, body.length]) {
+        const sent = body.subarray(0, size)
+        const response = await ask(channel, `${appPath()}/large`, { method: "POST", body: sent })
+        expect(response.status).toBe(201)
+        const got = Buffer.from(await response.arrayBuffer()).subarray("POST undefined ".length)
+        expect(got.equals(sent)).toBe(true)
+      }
+
+      // Change what the browser sends, after it was sealed.
+      const { fetch } = globalThis
+      const sendChanged = async (change: (message: Uint8Array) => Uint8Array) => {
+        finished = 0
+        let status = 0
+        globalThis.fetch = async (url, init) => {
+          const response = await fetch(url, {
+            ...init,
+            body: init?.body && (change(init.body as Uint8Array) as BodyInit),
+          })
+          // Only a new key is asked for besides.
+          status = String(url).endsWith("/key") ? status : response.status
+          return response
+        }
+        try {
+          await expect(ask(channel, `${appPath()}/large`, { method: "POST", body })).rejects.toThrow("403")
+        } finally {
+          globalThis.fetch = fetch
+        }
+        expect(status).toBe(403)
+        // The app must never take a part for the whole.
+        expect(finished).toBe(0)
+      }
+      await sendChanged((message) => {
+        const changed = message.slice()
+        changed[changed.length - 1] ^= 1
+        return changed
+      })
+      await sendChanged((message) => message.slice(0, -26))
+      // Swap two whole messages.
+      await sendChanged((message) => {
+        const at = (from: number) => from + 4 + new DataView(message.buffer).getUint32(from)
+        const [a, b, c] = [at(POINT), at(at(POINT)), at(at(at(POINT)))]
+        return concat(message.subarray(0, a), message.subarray(b, c), message.subarray(a, b), message.subarray(c))
+      })
+      expect((await ask(channel, `${appPath()}/after`)).status).toBe(201)
+    },
+    SLOW,
+  )
+
+  it(
+    "should answer large uploads that nobody reads",
+    async () => {
+      const body = new Uint8Array(8 * PIECE)
+      const stranger = await newChannel()
+      for (let i = 0; i < 2; i++) {
+        expect((await ask(stranger, `${appPath()}/large`, { method: "POST", body })).status).toBe(401)
+      }
+      const channel = await newChannel()
+      await login(channel)
+      for (let i = 0; i < 2; i++) {
+        // The proxy sometimes only sees that the app hung up, also without encryption.
+        expect([413, 500]).toContain((await ask(channel, `${appPath()}/early`, { method: "POST", body })).status)
+        // Nothing listens there.
+        expect((await ask(channel, "/proxy/1/", { method: "POST", body })).status).toBe(500)
+      }
+      expect((await ask(channel, `${appPath()}/after`)).status).toBe(201)
+    },
+    SLOW,
+  )
+
+  it("should pass large answers on", async () => {
+    const channel = await newChannel()
+    await login(channel)
+    const got = Buffer.from(await (await ask(channel, `${appPath()}/big`)).arrayBuffer())
+    expect(got.length).toBe(big.length)
+    expect(got.equals(big)).toBe(true)
+  })
+
+  it(
+    "should answer many requests at once and keep answers without a body",
+    async () => {
+      const channel = await newChannel()
+      await login(channel)
+      const answers = await Promise.all(
+        Array.from({ length: 12 }, async (_, i) => (await ask(channel, `${appPath()}/${i}`)).headers.get("x-url")),
+      )
+      expect(answers).toEqual(Array.from({ length: 12 }, (_, i) => `/${i}`))
+      const response = await ask(channel, `${appPath()}/empty`)
+      expect(response.status).toBe(204)
+      expect(response.body).toBe(null)
+      const head = await ask(channel, `${appPath()}/head`, { method: "HEAD" })
+      expect(head.status).toBe(201)
+      expect(await head.text()).toBe("")
+    },
+    SLOW,
+  )
+
   it("should register again when the server forgot the key", async () => {
-    const other = (await suite.kem.generateKeyPair()).publicKey
+    const other = (await web.suite.kem.generateKeyPair()).publicKey
     for (const change of [{ id: "forgotten" }, { server: other }, { skew: 60 * 60 * 1000 }]) {
       expect((await ask(await newChannel(change), "/login")).status).toBe(200)
     }

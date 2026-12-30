@@ -17,11 +17,10 @@ import { generateUuid, logError } from "../common/util"
 import { DefaultedArgs } from "./cli"
 import { rootPath, vsRootPath } from "./constants"
 import { replaceTemplates } from "./http"
+import { native, rememberKey } from "./sealedNative"
 
 /** How long a sealed message stays valid. */
 const MAX_AGE = 5 * 60 * 1000
-/** shortcut: a sealed request is held in memory whole, stream it if someone needs larger uploads. */
-const MAX_BODY = 100 * 1024 * 1024
 /** Read no further from a web socket while this many messages wait. */
 const MAX_WAITING = 32
 
@@ -76,7 +75,7 @@ export class Gateway {
       os.platform() === "win32"
         ? `\\\\.\\pipe\\code-server-${generateUuid()}`
         : path.join(await fs.mkdtemp(path.join(os.tmpdir(), "code-server-")), "gateway.sock")
-    return new Gateway(args, socket, await getToken(args["user-data-dir"]), await sealed.suite.kem.generateKeyPair())
+    return new Gateway(args, socket, await getToken(args["user-data-dir"]), await native.suite.kem.generateKeyPair())
   }
 
   private constructor(
@@ -94,12 +93,7 @@ export class Gateway {
       next()
     })
     this.router.post("/_sealed/key", this.register)
-    this.router.post(
-      "/_sealed",
-      this.known,
-      express.raw({ type: () => true, limit: MAX_BODY, inflate: false }),
-      this.request,
-    )
+    this.router.post("/_sealed", this.request)
     // The browser asks for this file by the name that VS Code registers.
     this.router.get("/_static/out/browser/serviceWorker.js", (_, res) => {
       res.set("Service-Worker-Allowed", "/")
@@ -173,8 +167,10 @@ export class Gateway {
     if (proof.length !== wanted.length || !crypto.timingSafeEqual(proof, wanted)) {
       return void res.status(HttpCode.Forbidden).json({ error: "The token of the link is wrong" })
     }
-    const key = await sealed.suite.kem.deserializePublicKey(point).catch(() => undefined)
-    if (!key) {
+    let key: CryptoKey
+    try {
+      key = rememberKey(point)
+    } catch (error) {
       return void res.status(HttpCode.BadRequest).json({ error: "This is not a P-256 public key" })
     }
     const id = crypto.createHash("sha256").update(point).digest("hex")
@@ -182,7 +178,7 @@ export class Gateway {
     res.set({ "X-Id": id, "X-Time": String(Date.now()), "Cache-Control": "no-store" })
     res
       .type("application/octet-stream")
-      .send(Buffer.from(await sealed.suite.kem.serializePublicKey(this.keys.publicKey)))
+      .send(Buffer.from(await native.suite.kem.serializePublicKey(this.keys.publicKey)))
   }
 
   /** Throw unless the message is recent and was not used before. */
@@ -231,70 +227,162 @@ export class Gateway {
     }
   }
 
-  /** Check the id first so that a stranger cannot make us read a large body. */
-  private known: express.RequestHandler = (req, res, next) => {
-    if (!this.keychain.has(String(req.headers["x-id"]))) {
-      return void res.status(HttpCode.Forbidden).json({ error: "Unknown id" })
-    }
-    next()
+  private peer(client: Client): sealed.Peer {
+    return { engine: native, mine: this.keys, theirs: client.key, token: this.token }
   }
 
   private request: express.RequestHandler = async (req, res, next) => {
     const id = String(req.headers["x-id"])
-    const client = this.keychain.get(id)!
-    const peer = { mine: this.keys, theirs: client.key, token: this.token }
-    const message = Buffer.from(req.body)
-    const point = message.subarray(0, sealed.POINT)
+    const client = this.keychain.get(id)
+    if (!client) {
+      return void res.status(HttpCode.Forbidden).json({ error: "Unknown id" })
+    }
+    const chunks = req.iterator({ destroyOnReturn: false })
+    const { take, takeFrame } = sealed.reader(() => chunks.next())
+    /** Read what is left, or the next request on this connection never gets through. */
+    const drain = async () => {
+      try {
+        let left = await chunks.next()
+        while (!left.done) {
+          left = await chunks.next()
+        }
+      } catch {
+        // The browser gave up, which is fine too.
+      }
+    }
+    const refuse = (error: unknown) => {
+      logger.debug(`refused a sealed request: ${error}`)
+      res.status(HttpCode.Forbidden).json({ error: "Could not open the message" })
+      return drain()
+    }
+
     let head: sealed.RequestHead
     let body: Uint8Array
+    let exchange: sealed.Exchange
     try {
-      const open = await sealed.opener(peer, "request", sealed.utf8(id), point)
-      const plain = await open(message.subarray(sealed.POINT))
-      const end = plain.indexOf(10)
-      head = JSON.parse(sealed.text(plain.subarray(0, end)))
-      body = plain.subarray(end + 1)
+      const point = await take(sealed.POINT)
+      const { first, ...rest } = await sealed.accept(
+        this.peer(client),
+        "request",
+        sealed.utf8(id),
+        point,
+        sealed.join(await takeFrame()),
+      )
+      const end = first.indexOf(10)
+      head = JSON.parse(sealed.text(first.subarray(0, end)))
+      body = first.subarray(end + 1)
+      exchange = rest
       this.useOnce(point, head.time)
+      if (body.length > head.size) {
+        throw new Error("the body is too long")
+      }
     } catch (error) {
-      logger.debug(`refused a sealed request: ${error}`)
-      return void res.status(HttpCode.Forbidden).json({ error: "Could not open the message" })
+      return refuse(error)
     }
 
     const headers = { ...this.headers(req, client), ...Object.fromEntries(head.headers) }
     if (head.method === "GET" || head.method === "HEAD") {
       delete headers.origin
     } else {
-      headers["content-length"] = String(body.length)
+      headers["content-length"] = String(head.size)
     }
     const inner = http.request({ socketPath: this.socket, method: head.method, path: head.url, headers })
+    let refusal: unknown
     res.on("close", () => inner.destroy())
-    inner.on("error", (error) => (res.headersSent ? res.destroy() : next(error)))
+    inner.on("error", (error) => {
+      if (res.headersSent) {
+        res.destroy()
+      } else if (!refusal) {
+        next(error)
+      }
+    })
     inner.on("response", async (response) => {
       try {
-        const { "set-cookie": cookies, ...rest } = response.headers
-        this.keepCookies(client, cookies)
-        const found: sealed.ResponseHead = {
-          status: response.statusCode || 500,
-          headers: Object.entries(rest).map(([name, value]) => [name, String(value)]),
-        }
-        const { point: answer, seal } = await sealed.sealer(peer, "response", point)
-        const messages = async function* () {
-          yield answer
-          yield sealed.frame(await seal(sealed.utf8(JSON.stringify(found))))
-          for await (const chunk of response) {
-            yield sealed.frame(await seal(chunk))
-          }
-          // An empty message marks the end so that a cut off answer is noticed.
-          yield sealed.frame(await seal(new Uint8Array()))
-        }
-        res.writeHead(200, { "Content-Type": "application/octet-stream", "Cache-Control": "no-store" })
-        await pipeline(messages, res)
+        await this.answer(client, exchange, response, res)
       } catch (error) {
         logger.debug(`sealed response ended early: ${error}`)
         response.destroy()
         res.destroy()
       }
     })
-    inner.end(body)
+    if (body.length === head.size) {
+      inner.end(body)
+      return drain()
+    }
+
+    const pieces = async function* () {
+      yield body
+      try {
+        const { openParts } = await exchange.up()
+        for (let left = head.size - body.length; left > 0;) {
+          const parts = await openParts(await takeFrame())
+          const size = parts.reduce((size, part) => size + part.length, 0)
+          left -= size
+          if (left < 0 || size === 0) {
+            throw new Error("the body does not have the promised length")
+          }
+          yield* parts
+        }
+      } catch (error) {
+        refusal = error
+        throw error
+      }
+    }
+    try {
+      await pipeline(pieces, inner)
+      await drain()
+    } catch (error) {
+      // The usual server sees a cut off request, since it knows the length.
+      inner.destroy()
+      if (refusal && !res.headersSent) {
+        return refuse(error)
+      }
+      // The error handler of `inner` answers, unless the answer came before the whole body was read.
+      await drain()
+    }
+  }
+
+  /** Seal an answer of the usual server and pass it on. */
+  private async answer(
+    client: Client,
+    exchange: sealed.Exchange,
+    response: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    const { "set-cookie": cookies, ...rest } = response.headers
+    this.keepCookies(client, cookies)
+    const head: sealed.ResponseHead = {
+      status: response.statusCode || 500,
+      headers: Object.entries(rest).map(([name, value]) => [name, String(value)]),
+    }
+    const salt = crypto.randomBytes(sealed.SALT)
+    const { sealFrame } = await exchange.down(salt)
+    /** The first byte marks the end so that a cut off answer is noticed. */
+    const message = (last: boolean, ...parts: Uint8Array[]) => sealFrame(new Uint8Array([last ? 1 : 0]), ...parts)
+
+    // A short answer is often here already and then fits in the first message.
+    const start = sealed.utf8(JSON.stringify(head) + "\n")
+    const early: Buffer = response.read() || Buffer.alloc(0)
+    const complete = response.complete && response.readableLength === 0 && early.length <= sealed.PIECE
+    const first = sealed.concat(salt, await message(complete, start, early.subarray(0, sealed.PIECE)))
+    res.writeHead(200, { "Content-Type": "application/octet-stream", "Cache-Control": "no-store" })
+    if (complete) {
+      response.resume()
+      return void res.end(first)
+    }
+    const messages = async function* () {
+      yield first
+      for (const piece of sealed.split(early.subarray(sealed.PIECE))) {
+        yield await message(false, piece)
+      }
+      for await (const chunk of response) {
+        for (const piece of sealed.split(chunk)) {
+          yield await message(false, piece)
+        }
+      }
+      yield await message(true)
+    }
+    await pipeline(messages, res)
   }
 
   private async connect(req: http.IncomingMessage, outer: Websocket, id: string): Promise<void> {
@@ -302,8 +390,7 @@ export class Gateway {
     if (!client) {
       return outer.close(sealed.RENEW)
     }
-    const peer = { mine: this.keys, theirs: client.key, token: this.token }
-    let open: sealed.Seal | undefined
+    let open: sealed.Open | undefined
     let inner: Websocket | undefined
 
     relay(outer, async (data) => {
@@ -313,15 +400,19 @@ export class Gateway {
       }
       const point = data.subarray(0, sealed.POINT)
       let head: sealed.SocketHead
+      let seal: sealed.Seal
+      const salt = crypto.randomBytes(sealed.SALT)
       try {
-        open = await sealed.opener(peer, "socket up", sealed.utf8(id), point)
-        head = JSON.parse(sealed.text(await open(data.subarray(sealed.POINT))))
+        const greeting = data.subarray(sealed.POINT)
+        const asked = await sealed.accept(this.peer(client), "socket", sealed.utf8(id), point, greeting)
+        head = JSON.parse(sealed.text(asked.first))
         this.useOnce(point, head.time)
+        open = (await asked.up()).open
+        seal = (await asked.down(salt)).seal
       } catch (error) {
         logger.debug(`refused a sealed web socket: ${error}`)
         return outer.close(sealed.RENEW)
       }
-      const down = await sealed.sealer(peer, "socket down", point)
       const target = new Websocket(`ws+unix:${this.socket}:${head.url}`, head.protocols, {
         headers: this.headers(req, client),
         perMessageDeflate: false,
@@ -330,14 +421,14 @@ export class Gateway {
         target.once("open", resolve)
         target.once("error", reject)
       }).then(async () => {
-        const hello = await down.seal(sealed.utf8(JSON.stringify({ protocol: target.protocol })))
-        await send(outer, sealed.concat(down.point, hello), true)
+        const hello = await seal(sealed.utf8(JSON.stringify({ protocol: target.protocol })))
+        await send(outer, sealed.concat(salt, hello), true)
       })
       relay(
         target,
         async (data, binary) => {
           await greeted
-          await send(outer, await down.seal(sealed.concat(new Uint8Array([binary ? 1 : 0]), data)), true)
+          await send(outer, await seal(new Uint8Array([binary ? 1 : 0]), data), true)
         },
         (code) => close(outer, code),
       )

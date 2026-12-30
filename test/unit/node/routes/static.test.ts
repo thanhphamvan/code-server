@@ -7,7 +7,8 @@ import * as integration from "../../../utils/integration"
 
 const NOT_FOUND = {
   code: 404,
-  message: /not found/i,
+  // Jest hides the original error, see `instanceof Error` in http-errors.
+  message: /not found|ENOENT/i,
 }
 
 describe("/_static", () => {

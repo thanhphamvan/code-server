@@ -7,7 +7,7 @@ import * as os from "os"
 import * as path from "path"
 import Websocket from "ws"
 import { Channel, register, SealedWebSocket } from "../../src/browser/sealedClient"
-import { suite } from "../../src/common/sealed"
+import { web } from "../../src/common/sealed"
 
 /**
  * Compares code-server with and without --encrypt.  The client is the code that
@@ -63,7 +63,7 @@ const startServer = async (dir: string, encrypt: boolean): Promise<Target> => {
     }
   }
   const token = (await fs.readFile(path.join(data, "encrypt-token"), "utf8")).trim()
-  const channel = new Channel(base, await register(base, await suite.kem.generateKeyPair(), token))
+  const channel = new Channel(base, await register(base, await web.suite.kem.generateKeyPair(), token))
   return {
     stop,
     fetch: (path, init) => channel.fetch(path, new Request(new URL(path, base), init)),
